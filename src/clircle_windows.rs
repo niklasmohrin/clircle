@@ -3,7 +3,8 @@ use crate::{Clircle, Stdio};
 use windows::Win32::{
     Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
     Storage::FileSystem::{
-        GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION, FILE_TYPE_DISK,
+        GetFileInformationByHandle, GetFileType, SetFilePointerEx, BY_HANDLE_FILE_INFORMATION,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_CURRENT, FILE_TYPE_DISK,
     },
     System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
 };
@@ -19,6 +20,8 @@ use std::{cmp, hash, io, mem, ops};
 pub(crate) struct Identifier {
     volume_serial: u32,
     file_index: u64,
+    size: u64,
+    is_regular_file: bool,
     handle: HANDLE,
     owns_handle: bool,
 }
@@ -50,9 +53,25 @@ impl Identifier {
         Ok(Self {
             volume_serial: fi.dwVolumeSerialNumber,
             file_index: u64::from(fi.nFileIndexHigh) << 32 | u64::from(fi.nFileIndexLow),
+            size: u64::from(fi.nFileSizeHigh) << 32 | u64::from(fi.nFileSizeLow),
+            // The file type was checked above, so this is either a file or a directory.
+            is_regular_file: fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0,
             handle,
             owns_handle,
         })
+    }
+
+    fn current_file_offset(&self) -> io::Result<u64> {
+        let mut offset = 0;
+        // SAFETY: The handle is valid for as long as the identifier exists. Moving by 0 bytes from
+        // the current position only reads the position.
+        // https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfilepointerex
+        unsafe { SetFilePointerEx(self.handle, 0, Some(&mut offset), FILE_CURRENT) }?;
+        u64::try_from(offset).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    fn has_content_left_to_read(&self) -> io::Result<bool> {
+        Ok(self.current_file_offset()? < self.size)
     }
 
     unsafe fn take_handle(&mut self) -> Option<HANDLE> {
@@ -69,6 +88,13 @@ impl Clircle for Identifier {
     #[must_use]
     fn into_inner(mut self) -> Option<File> {
         Some(unsafe { File::from_raw_handle(self.take_handle()?.0 as _) })
+    }
+
+    /// This is the same check as on Unix, which is the one from the GNU coreutils program `cat`.
+    fn surely_conflicts_with(&self, other: &Self) -> bool {
+        PartialEq::eq(self, other)
+            && self.is_regular_file
+            && other.has_content_left_to_read().unwrap_or(true)
     }
 }
 

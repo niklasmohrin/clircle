@@ -29,16 +29,15 @@
 //! let stdin = Identifier::stdin()?;
 //! let stdout = Identifier::stdout()?;
 //!
-//! if stdin.surely_conflicts_with(&stdout) {
+//! if stdout.surely_conflicts_with(&stdin) {
 //!     eprintln!("stdin and stdout are conflicting!");
 //! }
 //! # Some(())
 //! # }
 //! ```
 //!
-//! On Linux, the above snippet could be used to detect `cat < x > x`, while allowing just
-//! `cat`, although stdin and stdout are pointing to the same pty in both cases. On Windows, this
-//! code will not print anything, because the same operation is safe there.
+//! The above snippet could be used to detect `cat < x >> x`, while allowing just `cat`, although
+//! stdin and stdout are pointing to the same file or terminal in both cases.
 
 #![deny(clippy::all)]
 #![deny(missing_docs)]
@@ -72,9 +71,10 @@ pub trait Clircle: Eq + TryFrom<Stdio> + TryFrom<File> {
     /// this may also return `None`.
     fn into_inner(self) -> Option<File>;
 
-    /// Checks whether the two values will without doubt conflict. By default, this always returns
-    /// `false`, but implementors can override this method. Currently, only the Unix implementation
-    /// overrides `surely_conflicts_with`.
+    /// Checks whether writing to `self` while reading from `other` will without doubt conflict.
+    /// This is the case if both are the same regular file and `other` has content left to read.
+    /// By default, this always returns `false`, but implementors can override this method, which
+    /// the implementations for Unix and Windows do.
     fn surely_conflicts_with(&self, _other: &Self) -> bool {
         false
     }
@@ -160,6 +160,7 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
     use std::hash::Hash;
+    use std::io::{Seek, SeekFrom};
 
     fn contains_duplicates<T>(items: Vec<T>) -> bool
     where
@@ -167,6 +168,45 @@ mod tests {
     {
         let mut set = HashSet::new();
         items.into_iter().any(|item| !set.insert(item))
+    }
+
+    #[test]
+    fn test_conflicts_while_content_is_left() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("a");
+        let other_path = dir.path().join("b");
+        std::fs::write(&path, "content")?;
+        std::fs::write(&other_path, "content")?;
+
+        let output = Identifier::try_from(File::options().append(true).open(&path)?)?;
+
+        let input = Identifier::try_from(File::open(&path)?)?;
+        assert!(output.surely_conflicts_with(&input));
+
+        let other_input = Identifier::try_from(File::open(&other_path)?)?;
+        assert!(!output.surely_conflicts_with(&other_input));
+
+        let mut read_input = File::open(&path)?;
+        read_input.seek(SeekFrom::End(0))?;
+        let read_input = Identifier::try_from(read_input)?;
+        assert_eq!(output, read_input);
+        assert!(!output.surely_conflicts_with(&read_input));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_empty_file_does_not_conflict() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("a");
+
+        let output = Identifier::try_from(File::create(&path)?)?;
+        let input = Identifier::try_from(File::open(&path)?)?;
+
+        assert_eq!(output, input);
+        assert!(!output.surely_conflicts_with(&input));
+
+        Ok(())
     }
 
     #[test]
